@@ -9,9 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.memory import MemorySaver
 
-from document_agent.config import load_settings
+from document_agent.config import create_persistent_checkpointer, load_settings
 from document_agent.validators import ValidationResult
 from document_agent.workflow import (
     DocumentExportResult,
@@ -27,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="doc-agent",
         description=(
             "Interactive chat and document generation CLI (PDF, DOCX, PPTX, XLSX) "
-            "controlled by the LangGraph orchestrator -> Deep Agent -> Code Agent."
+            "controlled by the LangGraph orchestrator -> Read Skill -> Prepare Instructions -> Code Agent."
         ),
     )
     parser.add_argument(
@@ -39,6 +38,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--request",
         default=None,
         help="Optional follow-up export instruction (e.g. 'Export as a PDF.', 'Export as a DOCX.').",
+    )
+    parser.add_argument(
+        "--thread-id",
+        default=None,
+        help="Optional conversation thread ID. Omit to start a separate session (saved to history on exit).",
+    )
+    parser.add_argument(
+        "--new-chat",
+        action="store_true",
+        help="Clear previous history on the selected thread ID before starting.",
     )
     parser.add_argument(
         "--model",
@@ -86,7 +95,7 @@ def _format_display_path(output_file: Path, output_dir: Path) -> str:
 
 
 def _handle_generated_result(result: DocumentExportResult) -> int:
-    """Display only concise document generation status, file path, and validation outcome."""
+    """Display only concise document generation status, file path, access link, and validation outcome."""
     is_valid = (
         result.document_status == "success"
         and result.output_file is not None
@@ -167,52 +176,69 @@ def _run_interactive_session(args: argparse.Namespace) -> int:
         orchestrator_model=args.model,
         code_agent_model=args.code_agent_model,
     )
-    orchestrator = create_langgraph_orchestrator(
-        model=args.model,
-        code_agent_model=args.code_agent_model,
-        project_root=settings.project_root,
-        checkpointer=MemorySaver(),
-        debug=args.debug,
-    )
-    config: dict[str, Any] = {"configurable": {"thread_id": f"cli-{uuid.uuid4().hex[:8]}"}}
+    checkpointer = create_persistent_checkpointer(settings.project_root)
+    thread_id = args.thread_id or f"cli-{uuid.uuid4().hex[:8]}"
+    try:
+        if args.new_chat and args.thread_id:
+            checkpointer.delete_thread(thread_id)
 
-    if args.context:
-        orchestrator.update_state(config, {"messages": [HumanMessage(content=args.context.strip())]})
-        print("Loaded provided context. Enter your export request (e.g. 'Export as a PDF.'), or type 'exit'.")
-    else:
-        print("Document Generation Agent (LangGraph Orchestrator Interactive Mode)")
-        print("Ask any topic/question first, then ask to export as PDF, DOCX, PPTX, or XLSX. Type 'exit' to quit.\n")
+        orchestrator = create_langgraph_orchestrator(
+            model=args.model,
+            code_agent_model=args.code_agent_model,
+            project_root=settings.project_root,
+            checkpointer=checkpointer,
+            debug=args.debug,
+        )
+        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
 
-    while True:
-        try:
-            user_text = input("You: ").strip()
-        except EOFError:
-            break
+        if args.context:
+            orchestrator.update_state(config, {"messages": [HumanMessage(content=args.context.strip())]})
+            print("Loaded provided context. Enter your request, or type 'exit'.")
+        else:
+            existing_state = orchestrator.get_state(config)
+            existing_msgs = existing_state.values.get("messages", []) if existing_state and existing_state.values else []
+            print("Document Generation Agent (LangGraph Orchestrator Interactive Mode)")
+            if existing_msgs:
+                print(
+                    f"Resumed conversation ({len(existing_msgs)} saved messages, thread={thread_id}). "
+                    "Ask a follow-up, request PDF/DOCX/PPTX/XLSX, type 'new' to reset, or 'exit'.\n"
+                )
+            else:
+                print(
+                    "Ask any question, request a document from previous conversations, or ask to export as PDF, DOCX, PPTX, or XLSX. "
+                    "Type 'new' to start a separate conversation or 'exit' to quit.\n"
+                )
 
-        if not user_text:
-            continue
-        if user_text.lower() in {"exit", "quit", "q"}:
-            break
+        while True:
+            try:
+                user_text = input("You: ").strip()
+            except EOFError:
+                break
 
-        if is_export_request(user_text):
-            current_state = orchestrator.get_state(config)
-            prior_messages = current_state.values.get("messages", []) if current_state else []
-            if not prior_messages:
-                print("Please enter a topic or conversation context first before requesting an export.")
+            if not user_text:
+                continue
+            if user_text.lower() in {"exit", "quit", "q"}:
+                break
+            if user_text.lower() in {"new", "clear", "reset"}:
+                thread_id = f"cli-{uuid.uuid4().hex[:8]}"
+                config = {"configurable": {"thread_id": thread_id}}
+                print("Started a fresh conversation.\n")
                 continue
 
-        state = orchestrator.invoke({"messages": [HumanMessage(content=user_text)]}, config=config)
+            state = orchestrator.invoke({"messages": [HumanMessage(content=user_text)]}, config=config)
 
-        if state.get("route") == "document_generation":
-            export_result = _state_to_export_result(state, settings.output_dir)
-            _handle_generated_result(export_result)
-            print()
-        else:
-            messages = state.get("messages", [])
-            reply_text = _extract_chat_text(messages[-1].content) if messages else ""
-            print(f"\nAssistant:\n{reply_text}\n")
+            if state.get("route") == "document_generation":
+                export_result = _state_to_export_result(state, settings.output_dir)
+                _handle_generated_result(export_result)
+                print()
+            else:
+                messages = state.get("messages", [])
+                reply_text = _extract_chat_text(messages[-1].content) if messages else ""
+                print(f"\nAssistant:\n{reply_text}\n")
 
-    return 0
+        return 0
+    finally:
+        checkpointer.conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -229,12 +255,34 @@ def main(argv: list[str] | None = None) -> int:
             )
             return _handle_generated_result(result)
 
-        if not sys.stdin.isatty() and (args.context is None or args.request is None):
-            print(
-                "In non-interactive mode, provide both --context and --request, or run interactively in a terminal.",
-                file=sys.stderr,
+        if args.request is not None:
+            settings = load_settings(
+                orchestrator_model=args.model,
+                code_agent_model=args.code_agent_model,
             )
-            return 2
+            checkpointer = create_persistent_checkpointer(settings.project_root)
+            thread_id = args.thread_id or f"cli-{uuid.uuid4().hex[:8]}"
+            try:
+                if args.new_chat and args.thread_id:
+                    checkpointer.delete_thread(thread_id)
+                orchestrator = create_langgraph_orchestrator(
+                    model=args.model,
+                    code_agent_model=args.code_agent_model,
+                    project_root=settings.project_root,
+                    checkpointer=checkpointer,
+                    debug=args.debug,
+                )
+                state = orchestrator.invoke(
+                    {"messages": [HumanMessage(content=args.request.strip())]},
+                    config={"configurable": {"thread_id": thread_id}},
+                )
+            finally:
+                checkpointer.conn.close()
+            if state.get("route") == "document_generation":
+                return _handle_generated_result(_state_to_export_result(state, settings.output_dir))
+            messages = state.get("messages", [])
+            print(_extract_chat_text(messages[-1].content) if messages else "")
+            return 1 if state.get("route") == "clarify" else 0
 
         return _run_interactive_session(args)
     except Exception as exc:

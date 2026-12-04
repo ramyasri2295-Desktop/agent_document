@@ -15,9 +15,10 @@ from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import MemorySaver
 from pydantic import PrivateAttr
 
-from document_agent.config import create_workspace_backend
+from document_agent.config import create_persistent_checkpointer, create_workspace_backend
 from document_agent.validators import validate_document
 from document_agent.workflow import (
+    _detect_implicit_document_request,
     create_code_agent,
     create_langgraph_orchestrator,
     detect_document_request,
@@ -92,6 +93,12 @@ def test_workspace_backend_ignores_venv_during_glob_and_ls() -> None:
 
 def test_detect_document_request_extracts_canonical_formats() -> None:
     assert detect_document_request("Export as a PDF.") == "pdf"
+    assert (
+        detect_document_request(
+            'from previous result of top 20 heavy traffic in bengaluru "compress it to 3 pages, keep it concise and generate a pdf'
+        )
+        == "pdf"
+    )
     assert detect_document_request("genearte a pdf") == "pdf"
     assert detect_document_request("exprot as docx") == "docx"
     assert detect_document_request("give me a ppt") == "pptx"
@@ -496,3 +503,367 @@ def test_single_step_run_document_script_tool_generates_and_validates() -> None:
     finally:
         if target_pdf.exists():
             target_pdf.unlink()
+
+
+def _seed_minimal_skills(project_root: Path) -> None:
+    for fmt in ("pdf", "docx", "pptx", "xlsx"):
+        skill_dir = project_root / "skills" / f"{fmt}-generation"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {fmt}-generation\ndescription: {fmt}\n---\n# {fmt.upper()} Skill",
+            encoding="utf-8",
+        )
+
+
+def test_persistent_checkpointer_preserves_and_retrieves_separate_sessions(tmp_path: Path) -> None:
+    """Verify separate sessions persist across restarts and are retrieved dynamically."""
+    _seed_minimal_skills(tmp_path)
+    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
+    assert _detect_implicit_document_request("Compress the previous report to 3 pages.") == "pdf"
+
+    # Session 1: user asks normal Q&A on thread-1 and exits
+    saver1 = create_persistent_checkpointer(tmp_path)
+    try:
+        orch1 = create_langgraph_orchestrator(
+            model=_ScriptedToolChatModel(
+                responses=[
+                    AIMessage(
+                        content="Top 20 roads include Outer Ring Road, Hosur Road, Ballari Road, Silk Board, Hebbal."
+                    )
+                ]
+            ),
+            code_agent_model=_ScriptedToolChatModel(responses=[AIMessage(content="unused")]),
+            project_root=tmp_path,
+            checkpointer=saver1,
+        )
+        s1 = orch1.invoke(
+            {"messages": [HumanMessage(content="What are the top 20 heavy traffic areas in Bengaluru?")]},
+            config={"configurable": {"thread_id": "session-1"}},
+        )
+        assert s1["route"] == "qa"
+    finally:
+        saver1.conn.close()
+
+    # Session 2: brand new SQLite checkpointer & brand new thread-2 references Session 1 dynamically
+    compressed_pdf = tmp_path / "output" / "bengaluru_traffic_3pages.pdf"
+    script = textwrap.dedent(
+        f"""
+        from templates.pdf_template import ArcadisPdfTemplate
+        t = ArcadisPdfTemplate(title="Top 20 Heavy Traffic Areas in Bengaluru (Concise)")
+        story = []
+        t.add_title_banner(story)
+        t.add_paragraph(story, "Concise 3-page summary of Outer Ring Road, Hosur Road, Ballari Road.")
+        t.build({str(compressed_pdf)!r}, story)
+        """
+    ).strip()
+
+    code_model_2 = _ScriptedToolChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_run_1",
+                        "name": "run_document_script",
+                        "args": {
+                            "script_code": script,
+                            "output_filename": "output/bengaluru_traffic_3pages.pdf",
+                            "expected_format": "pdf",
+                        },
+                    }
+                ],
+            ),
+            AIMessage(content='{"file_path": "output/bengaluru_traffic_3pages.pdf", "file_type": "pdf", "valid": true}'),
+        ]
+    )
+    saver2 = create_persistent_checkpointer(tmp_path)
+    try:
+        orch2 = create_langgraph_orchestrator(
+            model=_ScriptedToolChatModel(responses=[AIMessage(content="unused")]),
+            code_agent_model=code_model_2,
+            project_root=tmp_path,
+            checkpointer=saver2,
+        )
+        s2 = orch2.invoke(
+            {
+                "messages": [
+                    HumanMessage(
+                        content="From the previous Bengaluru traffic results, make it concise, compress it to 3 pages, and generate a PDF."
+                    )
+                ]
+            },
+            config={"configurable": {"thread_id": "session-2"}},
+        )
+        assert s2["route"] == "document_generation"
+        assert s2["requested_format"] == "pdf"
+        assert s2["retrieved_thread_id"] == "session-1"
+        assert s2["document_status"] == "success"
+        assert Path(s2["output_file"]) == compressed_pdf.resolve()
+
+        code_prompt = _content_to_text(code_model_2._seen_messages[0][-1].content)
+        assert "What are the top 20 heavy traffic areas in Bengaluru?" in code_prompt
+        assert "Outer Ring Road, Hosur Road, Ballari Road" in code_prompt
+        assert "compress it to 3 pages" in code_prompt
+    finally:
+        saver2.conn.close()
+
+
+@pytest.mark.parametrize(
+    ("request_text", "expected_fmt", "filename", "script_template"),
+    [
+        (
+            "Generate a PDF from my previous result.",
+            "pdf",
+            "output/prev_result.pdf",
+            """
+            from templates.pdf_template import ArcadisPdfTemplate
+            t = ArcadisPdfTemplate(title="Previous Result PDF")
+            story = []
+            t.add_title_banner(story)
+            t.add_paragraph(story, "Summary derived from previous conversation.")
+            t.build({path!r}, story)
+            """,
+        ),
+        (
+            "Compress the previous report to 3 pages.",
+            "pdf",
+            "output/compressed_report.pdf",
+            """
+            from templates.pdf_template import ArcadisPdfTemplate
+            t = ArcadisPdfTemplate(title="Compressed Report")
+            story = []
+            t.add_title_banner(story)
+            t.add_paragraph(story, "Compressed 3-page report content.")
+            t.build({path!r}, story)
+            """,
+        ),
+        (
+            "Convert the previous answer into DOCX.",
+            "docx",
+            "output/prev_answer.docx",
+            """
+            from templates.docx_template import ArcadisDocxTemplate
+            t = ArcadisDocxTemplate(title="Previous Answer DOCX")
+            t.add_title_block()
+            t.add_paragraph("Converted previous answer into DOCX.")
+            t.save({path!r})
+            """,
+        ),
+        (
+            "Export the content we discussed earlier as PPTX.",
+            "pptx",
+            "output/earlier_content.pptx",
+            """
+            from pptx import Presentation
+            from pptx.util import Inches
+            from templates.branding import get_logo_path
+            prs = Presentation()
+            slide = prs.slides.add_slide(prs.slide_layouts[6])
+            slide.shapes.add_picture(str(get_logo_path()), Inches(0.5), Inches(0.4), height=Inches(0.4))
+            tb = slide.shapes.add_textbox(Inches(0.5), Inches(1.2), Inches(11.0), Inches(1.0))
+            tb.text_frame.text = "Content Discussed Earlier"
+            prs.save({path!r})
+            """,
+        ),
+        (
+            "Export my previous result into an XLSX spreadsheet.",
+            "xlsx",
+            "output/prev_result.xlsx",
+            """
+            from openpyxl import Workbook
+            from openpyxl.drawing.image import Image as XLImage
+            from templates.branding import ARCADIS_BRANDING, get_logo_path
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Previous"
+            img = XLImage(str(get_logo_path()))
+            img.height = 36
+            img.width = 207
+            ws.add_image(img, "A1")
+            ws["A4"] = "Item"
+            ws["B4"] = "Count"
+            ws["A5"] = "Transit Hubs"
+            ws["B5"] = 10
+            ws["A6"] = "Total"
+            ws["B6"] = "=SUM(B5:B5)"
+            ws.oddFooter.left.text = ARCADIS_BRANDING.default_footer_note
+            wb.save({path!r})
+            """,
+        ),
+    ],
+)
+def test_cross_session_supports_generic_followups_and_all_formats(
+    tmp_path: Path,
+    request_text: str,
+    expected_fmt: str,
+    filename: str,
+    script_template: str,
+) -> None:
+    """Verify generic previous-conversation follow-ups work across restarts for PDF, DOCX, PPTX, XLSX."""
+    _seed_minimal_skills(tmp_path)
+    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
+    target_path = tmp_path / filename
+
+    saver1 = create_persistent_checkpointer(tmp_path)
+    try:
+        orch1 = create_langgraph_orchestrator(
+            model=_ScriptedToolChatModel(
+                responses=[AIMessage(content="Prior detailed findings covering transit corridors and demand metrics.")]
+            ),
+            code_agent_model=_ScriptedToolChatModel(responses=[AIMessage(content="unused")]),
+            project_root=tmp_path,
+            checkpointer=saver1,
+        )
+        orch1.invoke(
+            {"messages": [HumanMessage(content="Analyze major urban transit demand patterns.")]},
+            config={"configurable": {"thread_id": "seed-thread"}},
+        )
+    finally:
+        saver1.conn.close()
+
+    script_code = textwrap.dedent(script_template).strip().format(path=str(target_path))
+    code_model = _ScriptedToolChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_script",
+                        "name": "run_document_script",
+                        "args": {
+                            "script_code": script_code,
+                            "output_filename": filename,
+                            "expected_format": expected_fmt,
+                        },
+                    }
+                ],
+            ),
+            AIMessage(
+                content=f'{{"file_path": "{filename}", "file_type": "{expected_fmt}", "valid": true}}'
+            ),
+        ]
+    )
+
+    saver2 = create_persistent_checkpointer(tmp_path)
+    try:
+        orch2 = create_langgraph_orchestrator(
+            model=_ScriptedToolChatModel(responses=[AIMessage(content="unused")]),
+            code_agent_model=code_model,
+            project_root=tmp_path,
+            checkpointer=saver2,
+        )
+        result = orch2.invoke(
+            {"messages": [HumanMessage(content=request_text)]},
+            config={"configurable": {"thread_id": "followup-thread"}},
+        )
+        assert result["route"] == "document_generation"
+        assert result["requested_format"] == expected_fmt
+        assert result["retrieved_thread_id"] == "seed-thread"
+        assert result["document_status"] == "success"
+        assert Path(result["output_file"]) == target_path.resolve()
+        prompt_sent = _content_to_text(code_model._seen_messages[0][-1].content)
+        assert "Prior detailed findings covering transit corridors" in prompt_sent
+    finally:
+        saver2.conn.close()
+
+
+def test_cross_session_asks_clarification_on_ambiguity_and_refuses_to_invent_missing(tmp_path: Path) -> None:
+    """Verify multiple matching threads trigger clarification and missing topics do not hallucinate."""
+    _seed_minimal_skills(tmp_path)
+    (tmp_path / "output").mkdir(parents=True, exist_ok=True)
+    saver = create_persistent_checkpointer(tmp_path)
+    code_model = _ScriptedToolChatModel(responses=[AIMessage(content="should not run until disambiguated")])
+    try:
+        orch = create_langgraph_orchestrator(
+            model=_ScriptedToolChatModel(
+                responses=[
+                    AIMessage(content="Bengaluru heavy traffic junctions: Silk Board and Outer Ring Road."),
+                    AIMessage(content="Bengaluru public parks: Cubbon Park and Lalbagh Botanical Garden."),
+                ]
+            ),
+            code_agent_model=code_model,
+            project_root=tmp_path,
+            checkpointer=saver,
+        )
+        orch.invoke(
+            {"messages": [HumanMessage(content="List heavy traffic spots in Bengaluru")]},
+            config={"configurable": {"thread_id": "bengaluru-traffic"}},
+        )
+        orch.invoke(
+            {"messages": [HumanMessage(content="List famous parks in Bengaluru")]},
+            config={"configurable": {"thread_id": "bengaluru-parks"}},
+        )
+
+        # 1. Missing topic -> refuse cleanly without calling Code Agent or pulling unrelated Bengaluru history
+        missing_state = orch.invoke(
+            {"messages": [HumanMessage(content="From the previous quantum computing results, generate a PDF.")]},
+            config={"configurable": {"thread_id": "missing-session"}},
+        )
+        assert missing_state["route"] == "clarify"
+        assert missing_state["document_status"] == "no_context"
+        assert "No matching previous conversation" in missing_state["messages"][-1].content
+        assert code_model._idx == 0
+
+        # 2. Ambiguous Bengaluru request -> ask user which one they mean without generating unrelated output
+        ambig_state = orch.invoke(
+            {"messages": [HumanMessage(content="From the previous Bengaluru results, export as DOCX.")]},
+            config={"configurable": {"thread_id": "ambig-session"}},
+        )
+        assert ambig_state["route"] == "clarify"
+        assert ambig_state["document_status"] == "needs_clarification"
+        assert len(ambig_state["candidate_thread_ids"]) == 2
+        clarify_text = ambig_state["messages"][-1].content
+        assert "Which one would you like to use?" in clarify_text
+        assert "heavy traffic spots" in clarify_text
+        assert "famous parks" in clarify_text
+        assert code_model._idx == 0
+
+        # 3. User clarifies with keywords ("traffic") -> routes straight to code_agent with only traffic context
+        docx_path = tmp_path / "output" / "chosen_traffic.docx"
+        docx_script = textwrap.dedent(
+            f"""
+            from templates.docx_template import ArcadisDocxTemplate
+            t = ArcadisDocxTemplate(title="Selected Bengaluru Traffic")
+            t.add_title_block()
+            t.add_paragraph("Silk Board and Outer Ring Road.")
+            t.save({str(docx_path)!r})
+            """
+        ).strip()
+        code_model_resolved = _ScriptedToolChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_docx",
+                            "name": "run_document_script",
+                            "args": {
+                                "script_code": docx_script,
+                                "output_filename": "output/chosen_traffic.docx",
+                                "expected_format": "docx",
+                            },
+                        }
+                    ],
+                ),
+                AIMessage(content='{"file_path": "output/chosen_traffic.docx", "file_type": "docx", "valid": true}'),
+            ]
+        )
+        orch_resolved = create_langgraph_orchestrator(
+            model=_ScriptedToolChatModel(responses=[AIMessage(content="unused")]),
+            code_agent_model=code_model_resolved,
+            project_root=tmp_path,
+            checkpointer=saver,
+        )
+        resolved_state = orch_resolved.invoke(
+            {"messages": [HumanMessage(content="traffic")]},
+            config={"configurable": {"thread_id": "ambig-session"}},
+        )
+        assert resolved_state["route"] == "document_generation"
+        assert resolved_state["requested_format"] == "docx"
+        assert resolved_state["retrieved_thread_id"] == "bengaluru-traffic"
+        assert resolved_state["document_status"] == "success"
+        prompt_sent = _content_to_text(code_model_resolved._seen_messages[0][-1].content)
+        assert "Silk Board" in prompt_sent
+        assert "Cubbon Park" not in prompt_sent
+    finally:
+        saver.conn.close()

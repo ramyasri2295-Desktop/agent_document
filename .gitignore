@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Persistent chat checkpoints
+.agent_history/
+
 # Virtual environments
 .venv/
 venv/

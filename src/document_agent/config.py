@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,9 +13,10 @@ from deepagents.backends import LocalShellBackend
 from deepagents.backends.protocol import FileInfo, GlobResult, GrepResult, LsResult
 from deepagents.backends.utils import compile_grep_include_glob
 from dotenv import load_dotenv
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 IGNORED_WORKSPACE_DIRS = frozenset(
-    {".venv", "venv", ".git", "__pycache__", ".pytest_cache", "node_modules"}
+    {".venv", "venv", ".git", "__pycache__", ".pytest_cache", "node_modules", ".agent_history"}
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -167,6 +169,9 @@ def create_workspace_backend(project_root: Path | None = None, *, timeout: int =
     root_str = str(root)
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     py_parts = [src_dir, root_str]
+    for fallback in (str(PROJECT_ROOT / "src"), str(PROJECT_ROOT)):
+        if fallback not in py_parts:
+            py_parts.append(fallback)
     if existing_pythonpath:
         py_parts.append(existing_pythonpath)
 
@@ -180,3 +185,15 @@ def create_workspace_backend(project_root: Path | None = None, *, timeout: int =
             "PYTHONPATH": os.pathsep.join(py_parts),
         },
     )
+
+
+def create_persistent_checkpointer(project_root: Path | None = None) -> SqliteSaver:
+    """Create a thread-safe SQLite-backed LangGraph checkpointer for conversation persistence."""
+    root = (project_root or PROJECT_ROOT).resolve()
+    history_dir = root / ".agent_history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    db_path = history_dir / "checkpoints.sqlite"
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    saver = SqliteSaver(conn)
+    saver.setup()
+    return saver

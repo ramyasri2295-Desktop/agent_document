@@ -74,16 +74,6 @@ result = export_conversation_document(
 print(result.response_text)
 ```
 
-### Web UI (Chat + Inline Document Viewer)
-
-Launch the local Web UI to chat and view generated PDF, DOCX, PPTX, and XLSX documents directly in the browser:
-
-```powershell
-.venv\Scripts\doc-agent-web.exe
-```
-
-*(Opens `http://127.0.0.1:8000` automatically; pass `--no-browser` or `--port 8080` to customize.)*
-
 ### CLI
 
 **Interactive mode** (ask any question/topic, then export to PDF, DOCX, PPTX, or XLSX into `output/`):

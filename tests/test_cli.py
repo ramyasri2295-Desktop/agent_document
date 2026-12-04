@@ -18,10 +18,15 @@ def test_cli_has_no_hardcoded_topic_or_format_defaults() -> None:
     args = build_parser().parse_args([])
     assert args.context is None
     assert args.request is None
+    assert args.thread_id is None
+    assert args.new_chat is False
 
 
 def test_is_export_request_detects_all_supported_formats() -> None:
     assert is_export_request("Export as a PDF.")
+    assert is_export_request(
+        'from previous result of top 20 heavy traffic in bengaluru "compress it to 3 pages, keep it concise and generate a pdf'
+    )
     assert is_export_request("pdf")
     assert is_export_request("Export as a DOCX")
     assert is_export_request("Create a PPTX presentation")
